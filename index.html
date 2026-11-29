@@ -210,15 +210,15 @@
             if (active) {
                 dot.className = "w-2.5 h-2.5 rounded-full bg-emerald-400";
                 if (isCloudReady && isLanPeerReady) {
-                    text.textContent = "Ağ & Bulut Eşitlendi";
+                    text.textContent = "Tüm Ağlar & Bulut Eşitlendi";
                 } else if (isLanPeerReady) {
-                    text.textContent = "Aynı Ağ Bağlı (Canlı)";
+                    text.textContent = "Wi-Fi & Mobil Veri Bağlı (Canlı)";
                 } else {
-                    text.textContent = labelText || "Canlı Bağlı (Tüm Cihazlar)";
+                    text.textContent = labelText || "Canlı Bağlı (Tüm Ağlar)";
                 }
             } else {
                 dot.className = "w-2.5 h-2.5 rounded-full bg-amber-400 animate-pulse";
-                text.textContent = labelText || "Ağ Eşitlemesi Aranıyor...";
+                text.textContent = labelText || "İnternet Eşitlemesi Kuruluyor...";
             }
         }
 
@@ -382,9 +382,21 @@
 
             if (typeof window.Peer === "undefined") return;
 
+            const peerIceConfig = {
+                debug: 0,
+                config: {
+                    iceServers: [
+                        { urls: "stun:stun.l.google.com:19302" },
+                        { urls: "stun:stun1.l.google.com:19302" },
+                        { urls: "stun:stun2.l.google.com:19302" },
+                        { urls: "stun:global.stun.twilio.com:3478" }
+                    ]
+                }
+            };
+
             const connectAsClient = () => {
                 try {
-                    const clientPeer = new window.Peer();
+                    const clientPeer = new window.Peer(peerIceConfig);
                     clientPeer.on("open", () => {
                         const conn = clientPeer.connect(LAN_ROOM_HOST_ID, { reliable: true });
                         lanClientConn = conn;
@@ -401,18 +413,19 @@
                         conn.on("close", () => {
                             isLanPeerReady = false;
                             updateSyncBadge(isCloudReady);
-                            setTimeout(initLocalNetworkSync, 4000);
+                            setTimeout(initLocalNetworkSync, 3500);
                         });
                         conn.on("error", () => {
                             isLanPeerReady = false;
                             updateSyncBadge(isCloudReady);
+                            setTimeout(initLocalNetworkSync, 5000);
                         });
                     });
                 } catch (e) {}
             };
 
             try {
-                const hostCandidate = new window.Peer(LAN_ROOM_HOST_ID);
+                const hostCandidate = new window.Peer(LAN_ROOM_HOST_ID, peerIceConfig);
                 hostCandidate.on("open", () => {
                     lanHostPeer = hostCandidate;
                     isLanPeerReady = true;
@@ -448,33 +461,97 @@
             } catch (e) {
                 connectAsClient();
             }
+
+            window.addEventListener("online", () => {
+                persistSharedState();
+                if (!isLanPeerReady) initLocalNetworkSync();
+            });
         }
 
-        window.recordPatrolEntry = async function (guardId) {
+        const GUARD_BUTTON_THEMES = [
+            "from-blue-600 to-indigo-700 hover:from-blue-700 hover:to-indigo-800 border-blue-400/40",
+            "from-amber-500 to-orange-600 hover:from-amber-600 hover:to-orange-700 border-amber-300/40",
+            "from-purple-600 to-fuchsia-700 hover:from-purple-700 hover:to-fuchsia-800 border-purple-400/40",
+            "from-cyan-600 to-teal-700 hover:from-cyan-700 hover:to-teal-800 border-cyan-400/40",
+            "from-rose-600 to-pink-700 hover:from-rose-700 hover:to-pink-800 border-rose-400/40",
+            "from-emerald-600 to-green-700 hover:from-emerald-700 hover:to-green-800 border-emerald-400/40"
+        ];
+
+        function updateClockLoop() {
+            const now = new Date();
+            const clockEl = document.getElementById("live-clock");
+            const dateEl = document.getElementById("live-date");
+            const slotBadgeEl = document.getElementById("active-slot-badge");
+
+            if (clockEl) clockEl.textContent = formatExactTime(now);
+            if (dateEl) dateEl.textContent = now.toLocaleDateString("tr-TR");
+            if (slotBadgeEl) slotBadgeEl.textContent = `Aktif Saat Dilimi: ${getCurrentPatrolSlot(now)}`;
+        }
+
+        function updateSoundButtonUI() {
+            const labelEl = document.getElementById("sound-label");
+            const iconEl = document.getElementById("sound-icon");
+            if (labelEl) labelEl.textContent = state.soundEnabled ? "Ses Açık" : "Ses Kapalı";
+            if (iconEl) iconEl.setAttribute("data-lucide", state.soundEnabled ? "volume-2" : "volume-x");
+            if (window.lucide) window.lucide.createIcons();
+        }
+
+        function updateLastRecordedUI() {
+            const infoEl = document.getElementById("last-recorded-info");
+            if (infoEl) infoEl.textContent = `Son Kayıt: ${state.lastRecordedText || "Henüz yok"}`;
+        }
+
+        function renderGuardsGrid() {
+            const grid = document.getElementById("guards-action-grid");
+            if (!grid) return;
+
+            const currentSlot = getCurrentPatrolSlot(new Date());
+            grid.innerHTML = (state.guards || []).map((guard, idx) => {
+                const theme = GUARD_BUTTON_THEMES[idx % GUARD_BUTTON_THEMES.length];
+                const slotTime = guard.logs && guard.logs[currentSlot];
+                const statusBadge = slotTime
+                    ? `<span class="px-2.5 py-1 rounded-full bg-black/30 text-emerald-200 text-[11px] font-bold">Kaydedildi: ${slotTime}</span>`
+                    : `<span class="px-2.5 py-1 rounded-full bg-white/20 text-white text-[11px] font-bold">${currentSlot} Kaydı Bekliyor</span>`;
+
+                return `<button type="button" onclick="recordPatrolForGuard('${guard.id}')" class="touch-target w-full text-left p-5 rounded-3xl bg-gradient-to-br ${theme} text-white border shadow-md hover:shadow-lg transition-all active:scale-[0.98] flex flex-col justify-between gap-3 cursor-pointer">
+                    <div class="flex items-center justify-between gap-2">
+                        <span class="w-10 h-10 rounded-2xl bg-white/20 flex items-center justify-center font-black text-base">${idx + 1}</span>
+                        ${statusBadge}
+                    </div>
+                    <div>
+                        <div class="text-base sm:text-lg font-extrabold tracking-tight leading-snug">${guard.name}</div>
+                        <div class="text-xs text-white/85 mt-0.5 font-medium">Devriye imzası atmak için dokunun</div>
+                    </div>
+                </button>`;
+            }).join("");
+
+            if (window.lucide) window.lucide.createIcons();
+        }
+
+        window.recordPatrolForGuard = async function (guardId) {
             if (isRecording) return;
-            const guard = state.guards.find(g => g.id === guardId);
+            const guard = (state.guards || []).find((g) => g.id === guardId);
             if (!guard) return;
 
             isRecording = true;
-            renderGuardsGrid();
+            try {
+                const now = new Date();
+                const slot = getCurrentPatrolSlot(now);
+                const exactTime = formatExactTime(now);
 
-            const now = new Date();
-            const slot = getCurrentPatrolSlot(now);
-            const exactTime = formatExactTime(now);
+                if (!guard.logs) guard.logs = {};
+                guard.logs[slot] = exactTime;
+                state.lastRecordedText = `${guard.name} (${slot} → ${exactTime})`;
 
-            playThreeSecondAlertSound();
-            await triggerThreeSecondRedFlash(guard.name, `${slot} (${exactTime})`);
-
-            if (!guard.logs) guard.logs = {};
-            guard.logs[slot] = exactTime;
-            state.lastRecordedText = `${guard.name} • ${slot} (${exactTime})`;
-
-            await persistSharedState();
-
-            isRecording = false;
-            renderGuardsGrid();
-            updateLastRecordedUI();
-            showToast("TEŞEKKÜRLER KAYIT YAPILDI.");
+                renderGuardsGrid();
+                updateLastRecordedUI();
+                playThreeSecondAlertSound();
+                await persistSharedState();
+                await triggerThreeSecondRedFlash(guard.name, `${slot} (${exactTime})`);
+                showToast("TEŞEKKÜRLER KAYIT YAPILDI.");
+            } finally {
+                isRecording = false;
+            }
         };
 
         window.toggleSoundSetting = async function () {
@@ -483,132 +560,20 @@
             await persistSharedState();
         };
 
-        function updateSoundButtonUI() {
-            const label = document.getElementById("sound-label");
-            const icon = document.getElementById("sound-icon");
-            if (label) label.textContent = state.soundEnabled ? "Ses Açık" : "Ses Kapalı";
-            if (icon) icon.setAttribute("data-lucide", state.soundEnabled ? "volume-2" : "volume-x");
-            if (window.lucide) window.lucide.createIcons();
-        }
-
-        function updateLastRecordedUI() {
-            const el = document.getElementById("last-recorded-info");
-            if (el) el.textContent = `Son Kayıt: ${state.lastRecordedText || "Henüz yok"}`;
-        }
-
-        const GUARD_BUTTON_PALETTES = [
-            {
-                card: "bg-gradient-to-br from-blue-50 via-indigo-50 to-blue-100/80 border-blue-400 hover:border-blue-600 hover:from-blue-100 hover:to-indigo-100",
-                avatar: "bg-gradient-to-br from-blue-600 to-indigo-700 text-white shadow-sm",
-                title: "text-blue-950",
-                sub: "text-blue-800",
-                badge: "bg-blue-600 text-white",
-                total: "text-blue-900"
-            },
-            {
-                card: "bg-gradient-to-br from-amber-50 via-orange-50 to-amber-100/80 border-amber-400 hover:border-orange-600 hover:from-amber-100 hover:to-orange-100",
-                avatar: "bg-gradient-to-br from-orange-500 to-amber-600 text-white shadow-sm",
-                title: "text-amber-950",
-                sub: "text-amber-800",
-                badge: "bg-orange-600 text-white",
-                total: "text-amber-900"
-            },
-            {
-                card: "bg-gradient-to-br from-purple-50 via-fuchsia-50 to-purple-100/80 border-purple-400 hover:border-purple-600 hover:from-purple-100 hover:to-fuchsia-100",
-                avatar: "bg-gradient-to-br from-purple-600 to-fuchsia-700 text-white shadow-sm",
-                title: "text-purple-950",
-                sub: "text-purple-800",
-                badge: "bg-purple-600 text-white",
-                total: "text-purple-900"
-            },
-            {
-                card: "bg-gradient-to-br from-cyan-50 via-teal-50 to-cyan-100/80 border-cyan-400 hover:border-teal-600 hover:from-cyan-100 hover:to-teal-100",
-                avatar: "bg-gradient-to-br from-cyan-600 to-teal-700 text-white shadow-sm",
-                title: "text-cyan-950",
-                sub: "text-cyan-800",
-                badge: "bg-teal-600 text-white",
-                total: "text-cyan-900"
-            },
-            {
-                card: "bg-gradient-to-br from-rose-50 via-pink-50 to-rose-100/80 border-rose-400 hover:border-rose-600 hover:from-rose-100 hover:to-pink-100",
-                avatar: "bg-gradient-to-br from-rose-600 to-pink-700 text-white shadow-sm",
-                title: "text-rose-950",
-                sub: "text-rose-800",
-                badge: "bg-rose-600 text-white",
-                total: "text-rose-900"
-            }
-        ];
-
-        function renderGuardsGrid() {
-            const container = document.getElementById("guards-action-grid");
-            if (!container) return;
-
-            const currentSlot = getCurrentPatrolSlot(new Date());
-            container.innerHTML = state.guards.map((guard, idx) => {
-                const loggedAt = guard.logs ? guard.logs[currentSlot] : null;
-                const totalDone = guard.logs ? Object.keys(guard.logs).length : 0;
-                const palette = GUARD_BUTTON_PALETTES[idx % GUARD_BUTTON_PALETTES.length];
-
-                return `
-                    <button type="button"
-                        onclick="recordPatrolEntry('${guard.id}')"
-                        ${isRecording ? "disabled" : ""}
-                        class="touch-target group relative text-left p-4 sm:p-5 rounded-2xl border-2 transition-all duration-200 cursor-pointer flex items-center justify-between gap-3
-                        ${loggedAt
-                            ? "bg-gradient-to-br from-emerald-100 via-green-50 to-emerald-100/90 border-emerald-500 hover:from-emerald-100 hover:to-green-100"
-                            : palette.card}
-                        ${isRecording ? "opacity-60 pointer-events-none" : "active:scale-[0.98] shadow-md"}">
-                        <div class="flex items-center gap-3.5 min-w-0">
-                            <div class="w-12 h-12 rounded-2xl flex items-center justify-center font-black text-base shrink-0
-                                ${loggedAt ? "bg-emerald-600 text-white shadow-sm" : palette.avatar}">
-                                ${idx + 1}
-                            </div>
-                            <div class="min-w-0">
-                                <div class="text-sm sm:text-base font-extrabold truncate ${loggedAt ? "text-emerald-950" : palette.title}">${guard.name}</div>
-                                <div class="text-xs font-semibold mt-0.5 ${loggedAt ? "text-emerald-800 font-bold" : palette.sub}">
-                                    ${loggedAt ? `${currentSlot} Kaydı Alındı (${loggedAt})` : `${currentSlot} Devriyesi İçin Dokunun`}
-                                </div>
-                            </div>
-                        </div>
-
-                        <div class="flex flex-col items-end shrink-0 gap-1">
-                            <span class="px-2.5 py-1 rounded-lg text-[11px] font-extrabold shadow-xs
-                                ${loggedAt ? "bg-emerald-600 text-white" : palette.badge}">
-                                ${loggedAt ? "KAYITLI" : "KAYIT YAP"}
-                            </span>
-                            <span class="text-[10px] font-bold ${loggedAt ? "text-emerald-900" : palette.total}">Toplam: ${totalDone}/12</span>
-                        </div>
-                    </button>
-                `;
-            }).join("");
-
-            if (window.lucide) window.lucide.createIcons();
-        }
-
-        function updateClockLoop() {
-            const now = new Date();
-            const clockEl = document.getElementById("live-clock");
-            const dateEl = document.getElementById("live-date");
-            const badgeEl = document.getElementById("active-slot-badge");
-
-            if (clockEl) clockEl.textContent = now.toLocaleTimeString("tr-TR");
-            if (dateEl) dateEl.textContent = now.toLocaleDateString("tr-TR");
-            if (badgeEl) badgeEl.textContent = `Aktif Saat Dilimi: ${getCurrentPatrolSlot(now)}`;
-        }
-
         async function initRealtimeSync() {
             loadLocalMirror();
             renderGuardsGrid();
             updateSoundButtonUI();
             updateLastRecordedUI();
+            initLocalNetworkSync();
 
             try {
                 if (typeof __firebase_config !== "undefined" && __firebase_config) {
                     const firebaseConfig = JSON.parse(__firebase_config);
-                    const appId = typeof __app_id !== "undefined" ? __app_id : "poskiran-devriye-ortak";
                     const app = initializeApp(firebaseConfig);
                     auth = getAuth(app);
                     db = getFirestore(app);
+                    const appId = typeof __app_id !== "undefined" ? __app_id : "default-app-id";
 
                     if (typeof __initial_auth_token !== "undefined" && __initial_auth_token) {
                         await signInWithCustomToken(auth, __initial_auth_token);
@@ -616,50 +581,22 @@
                         await signInAnonymously(auth);
                     }
 
-                    // Tüm cihazların ve ikinci uygulamanın bağlandığı ortak bulut dokümanı
-                    sharedDocRef = doc(db, "artifacts", appId, "public", "data", "patrol_live_sync", "current_night");
-
+                    sharedDocRef = doc(db, "artifacts", appId, "public", "data", "poskiran_patrol", "shared_state");
                     onSnapshot(sharedDocRef, (snap) => {
                         isCloudReady = true;
-                        updateSyncBadge(true, "Canlı Bağlı (Tüm Cihazlar)");
-
+                        updateSyncBadge(true);
                         if (snap.exists()) {
-                            const data = snap.data();
-                            if (data && Array.isArray(data.guards)) {
-                                applyIncomingRemoteState(data);
-                            }
+                            applyIncomingRemoteState(snap.data());
                         } else {
-                            // İlk kurulumda ortak dokümanı oluştur
                             persistSharedState();
                         }
-                    }, (error) => {
-                        console.error("Snapshot dinleme hatası:", error);
-                        updateSyncBadge(false, "Yerel Senkronizasyon");
+                    }, () => {
+                        updateSyncBadge(isLanPeerReady);
                     });
-                } else {
-                    updateSyncBadge(false, "Aynı Ağ Bağlantısı Bekleniyor");
                 }
             } catch (err) {
-                console.error("Bulut başlatma hatası:", err);
-                updateSyncBadge(false, "Aynı Ağ Bağlantısı Bekleniyor");
+                console.warn("Bulut bağlantısı başlatılamadı, ağ eşitlemesi devrede:", err);
             }
-
-            initLocalNetworkSync();
-
-            // Aynı cihazdaki sekmeler arası anlık eşitleme
-            window.addEventListener("storage", (event) => {
-                if (event.key === SHARED_STORAGE_KEY && event.newValue) {
-                    try {
-                        const updated = JSON.parse(event.newValue);
-                        if (updated && Array.isArray(updated.guards)) {
-                            state = { ...state, ...updated };
-                            renderGuardsGrid();
-                            updateSoundButtonUI();
-                            updateLastRecordedUI();
-                        }
-                    } catch (e) {}
-                }
-            });
         }
 
         window.addEventListener("load", () => {
