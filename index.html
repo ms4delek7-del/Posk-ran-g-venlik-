@@ -17,6 +17,8 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
     <!-- Lucide Icons -->
     <script src="https://unpkg.com/lucide@latest"></script>
+    <!-- PeerJS (Aynı İnternet / Wi-Fi Ağındaki Cihazlar Arası Doğrudan Eşitleme) -->
+    <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
     <style>
         body {
             font-family: 'Inter', sans-serif;
@@ -180,6 +182,12 @@
         let auth = null;
         let sharedDocRef = null;
         let isCloudReady = false;
+        let isLanPeerReady = false;
+        let lanHostPeer = null;
+        let lanClientConn = null;
+        const lanClientConnections = new Map();
+        const LAN_ROOM_HOST_ID = "poskiran-devriye-merkez-ag-v1";
+        const broadcastChannel = ("BroadcastChannel" in window) ? new BroadcastChannel("poskiran_devriye_lan_sync") : null;
         let isRecording = false;
         let toastTimer = null;
 
@@ -198,12 +206,19 @@
             const dot = document.getElementById("sync-dot");
             const text = document.getElementById("sync-text");
             if (!dot || !text) return;
-            if (connected) {
+            const active = connected || isCloudReady || isLanPeerReady;
+            if (active) {
                 dot.className = "w-2.5 h-2.5 rounded-full bg-emerald-400";
-                text.textContent = labelText || "Canlı Bağlı (Tüm Cihazlar)";
+                if (isCloudReady && isLanPeerReady) {
+                    text.textContent = "Ağ & Bulut Eşitlendi";
+                } else if (isLanPeerReady) {
+                    text.textContent = "Aynı Ağ Bağlı (Canlı)";
+                } else {
+                    text.textContent = labelText || "Canlı Bağlı (Tüm Cihazlar)";
+                }
             } else {
                 dot.className = "w-2.5 h-2.5 rounded-full bg-amber-400 animate-pulse";
-                text.textContent = labelText || "Yerel Mod / Bağlanıyor";
+                text.textContent = labelText || "Ağ Eşitlemesi Aranıyor...";
             }
         }
 
@@ -303,6 +318,14 @@
             state.lastUpdatedAt = new Date().toISOString();
             saveLocalMirror();
 
+            if (broadcastChannel) {
+                try {
+                    broadcastChannel.postMessage({ type: "SYNC_STATE", payload: state });
+                } catch (e) {}
+            }
+
+            broadcastStateOverLanNetwork();
+
             if (isCloudReady && sharedDocRef) {
                 try {
                     await setDoc(sharedDocRef, {
@@ -316,6 +339,114 @@
                 } catch (err) {
                     console.error("Bulut kayıt hatası:", err);
                 }
+            }
+        }
+
+        function applyIncomingRemoteState(incoming) {
+            if (!incoming || !Array.isArray(incoming.guards)) return;
+            const incomingTime = incoming.lastUpdatedAt ? Date.parse(incoming.lastUpdatedAt) : 0;
+            const currentTime = state.lastUpdatedAt ? Date.parse(state.lastUpdatedAt) : 0;
+            if (incomingTime && currentTime && incomingTime < currentTime) return;
+
+            state.guards = incoming.guards;
+            if (typeof incoming.soundEnabled === "boolean") state.soundEnabled = incoming.soundEnabled;
+            if (incoming.lastRecordedText) state.lastRecordedText = incoming.lastRecordedText;
+            if (incoming.lastUpdatedAt) state.lastUpdatedAt = incoming.lastUpdatedAt;
+
+            saveLocalMirror();
+            renderGuardsGrid();
+            updateSoundButtonUI();
+            updateLastRecordedUI();
+        }
+
+        function broadcastStateOverLanNetwork() {
+            const packet = { type: "SYNC_STATE", payload: state };
+            if (lanClientConn && lanClientConn.open) {
+                try { lanClientConn.send(packet); } catch (e) {}
+            }
+            lanClientConnections.forEach((conn) => {
+                if (conn && conn.open) {
+                    try { conn.send(packet); } catch (e) {}
+                }
+            });
+        }
+
+        function initLocalNetworkSync() {
+            if (broadcastChannel) {
+                broadcastChannel.onmessage = (event) => {
+                    if (event.data && event.data.type === "SYNC_STATE") {
+                        applyIncomingRemoteState(event.data.payload);
+                    }
+                };
+            }
+
+            if (typeof window.Peer === "undefined") return;
+
+            const connectAsClient = () => {
+                try {
+                    const clientPeer = new window.Peer();
+                    clientPeer.on("open", () => {
+                        const conn = clientPeer.connect(LAN_ROOM_HOST_ID, { reliable: true });
+                        lanClientConn = conn;
+                        conn.on("open", () => {
+                            isLanPeerReady = true;
+                            updateSyncBadge(true);
+                            conn.send({ type: "REQUEST_OR_PUSH", payload: state });
+                        });
+                        conn.on("data", (msg) => {
+                            if (msg && msg.type === "SYNC_STATE") {
+                                applyIncomingRemoteState(msg.payload);
+                            }
+                        });
+                        conn.on("close", () => {
+                            isLanPeerReady = false;
+                            updateSyncBadge(isCloudReady);
+                            setTimeout(initLocalNetworkSync, 4000);
+                        });
+                        conn.on("error", () => {
+                            isLanPeerReady = false;
+                            updateSyncBadge(isCloudReady);
+                        });
+                    });
+                } catch (e) {}
+            };
+
+            try {
+                const hostCandidate = new window.Peer(LAN_ROOM_HOST_ID);
+                hostCandidate.on("open", () => {
+                    lanHostPeer = hostCandidate;
+                    isLanPeerReady = true;
+                    updateSyncBadge(true);
+
+                    hostCandidate.on("connection", (conn) => {
+                        lanClientConnections.set(conn.peer, conn);
+                        conn.on("open", () => {
+                            conn.send({ type: "SYNC_STATE", payload: state });
+                        });
+                        conn.on("data", (msg) => {
+                            if (msg && (msg.type === "SYNC_STATE" || msg.type === "REQUEST_OR_PUSH")) {
+                                applyIncomingRemoteState(msg.payload);
+                                lanClientConnections.forEach((otherConn, peerId) => {
+                                    if (peerId !== conn.peer && otherConn.open) {
+                                        otherConn.send({ type: "SYNC_STATE", payload: state });
+                                    }
+                                });
+                                conn.send({ type: "SYNC_STATE", payload: state });
+                            }
+                        });
+                        conn.on("close", () => {
+                            lanClientConnections.delete(conn.peer);
+                        });
+                    });
+                });
+
+                hostCandidate.on("error", (err) => {
+                    if (err && err.type === "unavailable-id") {
+                        connectAsClient();
+                    }
+                });
+            } catch (e) {
+                connectAsClient();
             }
         }
 
@@ -495,16 +626,7 @@
                         if (snap.exists()) {
                             const data = snap.data();
                             if (data && Array.isArray(data.guards)) {
-                                state.guards = data.guards;
-                                if (typeof data.soundEnabled === "boolean") state.soundEnabled = data.soundEnabled;
-                                if (data.targetEmail) state.targetEmail = data.targetEmail;
-                                if (typeof data.mailWebhookUrl === "string") state.mailWebhookUrl = data.mailWebhookUrl;
-                                if (data.lastRecordedText) state.lastRecordedText = data.lastRecordedText;
-
-                                saveLocalMirror();
-                                renderGuardsGrid();
-                                updateSoundButtonUI();
-                                updateLastRecordedUI();
+                                applyIncomingRemoteState(data);
                             }
                         } else {
                             // İlk kurulumda ortak dokümanı oluştur
@@ -515,12 +637,14 @@
                         updateSyncBadge(false, "Yerel Senkronizasyon");
                     });
                 } else {
-                    updateSyncBadge(false, "Yerel Tarayıcı Senkronizasyonu");
+                    updateSyncBadge(false, "Aynı Ağ Bağlantısı Bekleniyor");
                 }
             } catch (err) {
                 console.error("Bulut başlatma hatası:", err);
-                updateSyncBadge(false, "Yerel Senkronizasyon");
+                updateSyncBadge(false, "Aynı Ağ Bağlantısı Bekleniyor");
             }
+
+            initLocalNetworkSync();
 
             // Aynı cihazdaki sekmeler arası anlık eşitleme
             window.addEventListener("storage", (event) => {
